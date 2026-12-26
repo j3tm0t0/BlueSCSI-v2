@@ -98,6 +98,7 @@ set(COMMON_SOURCES
     src/BlueSCSI_msc.cpp
     src/BlueSCSI_msc_initiator.cpp
     src/BlueSCSI_Toolbox.cpp
+    src/BlueSCSI_sjis.c
     src/ImageBackingStore.cpp
     src/ROMDrive.cpp
     src/QuirksCheck.cpp
@@ -212,6 +213,7 @@ set(COMMON_DEFINES
     PLATFORM_MASS_STORAGE
     FILE_COPY_CONSTRUCTOR_SELECT=FILE_COPY_CONSTRUCTOR_PUBLIC
     DISABLE_FS_H_WARNING
+    USE_UTF8_LONG_NAMES=1
     RECLOCKING_SUPPORTED
     PLATFORM_HAS_INITIATOR_MODE
     DISABLE_SWO

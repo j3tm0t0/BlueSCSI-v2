@@ -20,6 +20,7 @@
 #include "BlueSCSI_disk.h"
 #include "BlueSCSI_cdrom.h"
 #include "BlueSCSI_log.h"
+#include "BlueSCSI_sjis.h"
 #include <minIni.h>
 #include <SdFat.h>
 extern "C" {
@@ -72,6 +73,124 @@ void toolbox_get_effective_dir(char *dir_name)
 }
 #endif
 
+// ToolboxCharset = SJIS: names go to the host as Shift_JIS. Otherwise non-ASCII characters become '?'
+static bool toolboxIsSJIS()
+{
+    static int8_t sjis = -1;
+    if (sjis == -1)
+    {
+        char charset[8] = {0};
+        ini_gets("SCSI", "ToolboxCharset", "", charset, sizeof(charset), CONFIGFILE);
+        sjis = strcasecmp(charset, "SJIS") == 0;
+        if (sjis)
+            logmsg("-- ToolboxCharset = SJIS");
+    }
+    return sjis == 1;
+}
+
+// SdFat gives names in UTF-8. Exceeding MAX_PATH_UTF8 is treated like any other name that can not be read.
+#define MAX_PATH_UTF8 256
+static char g_toolbox_utf8[MAX_PATH_UTF8];
+
+// Name of a file as the host sees it, up to MAX_MAC_PATH bytes. Empty if the file is not to be listed.
+static void toolboxGetName(FsFile &file, char name[MAX_MAC_PATH + 1])
+{
+    size_t len = file.getName(g_toolbox_utf8, sizeof(g_toolbox_utf8));
+    if (!is_utf8(g_toolbox_utf8))
+    {
+        // A short (8.3) name without a long one: bytes in the character set of the system that wrote it
+        strlcpy(name, g_toolbox_utf8, MAX_MAC_PATH + 1);
+        return;
+    }
+    if (toolboxIsSJIS())
+    {
+        utf8_to_sjis(name, MAX_MAC_PATH + 1, g_toolbox_utf8);
+        return;
+    }
+    size_t n = 0;   // UTF-16 units, one '?' for each that is not ASCII
+    for (size_t i = 0; i < len; i++)
+    {
+        uint8_t c = g_toolbox_utf8[i];
+        if ((c & 0xC0) == 0x80) continue;
+        for (int units = c >= 0xF0 ? 2 : 1; units > 0; units--, n++)
+        {
+            if (n < MAX_MAC_PATH) name[n] = c < 0x7F ? c : '?';
+        }
+    }
+    if (n >= MAX_FILE_PATH) n = 0;
+    name[n < MAX_MAC_PATH ? n : MAX_MAC_PATH] = '\0';
+}
+
+// The directory to open on the SD card, in UTF-8. dir_name is what the host sees.
+// Every part that is not plain ASCII is looked up by its name as listed, so that a name the host got
+// from us always leads back to its directory, also when it has characters that Shift_JIS does not have.
+// The result is kept for the reads that follow; refresh looks at the card again.
+static const char *toolboxRealDir(const char *dir_name, bool refresh = false)
+{
+    static char host_dir[MAX_FILE_PATH];
+    static char real_dir[MAX_PATH_UTF8];
+
+    if (!toolboxIsSJIS())
+        return dir_name;
+    if (g_toolbox_dir_override[0] == '\0')
+    {
+        ini_gets("SCSI", "ToolBoxSharedDir", "/shared", real_dir, sizeof(real_dir), CONFIGFILE);
+        host_dir[0] = '\0';
+        return real_dir;
+    }
+    if (!refresh && strcmp(host_dir, dir_name) == 0)
+        return real_dir;
+
+    size_t n = 0;
+    const char *p = dir_name;
+    real_dir[0] = '\0';
+    while (*p)
+    {
+        while (*p == '/') p++;
+        if (*p == '\0') break;
+        char part[MAX_FILE_PATH];
+        size_t len = 0;
+        bool ascii = true;
+        for (; *p && *p != '/'; p++)
+        {
+            if ((uint8_t)*p >= 0x80 || *p == '?') ascii = false;
+            part[len++] = *p;
+        }
+        part[len] = '\0';
+
+        const char *found = ascii ? part : NULL;
+        FsFile dir;
+        if (!ascii && dir.open(n ? real_dir : "/"))
+        {
+            FsFile file;
+            char name[MAX_MAC_PATH + 1];
+            while (!found && file.openNext(&dir, O_RDONLY))
+            {
+                if (file.isDirectory())
+                {
+                    toolboxGetName(file, name);
+                    if (strcmp(name, part) == 0) found = g_toolbox_utf8;
+                }
+                file.close();
+            }
+        }
+        size_t found_len = found ? strlen(found) : 0;
+        if (!found || n + 1 + found_len >= sizeof(real_dir))
+        {
+            dbgmsg("TOOLBOX: no such directory: '", dir_name, "'");
+            host_dir[0] = '\0';
+            real_dir[0] = '\0';     // does not open
+            return real_dir;
+        }
+        real_dir[n++] = '/';
+        memcpy(real_dir + n, found, found_len + 1);
+        n += found_len;
+    }
+    if (n == 0) strcpy(real_dir, "/");
+    strcpy(host_dir, dir_name);
+    return real_dir;
+}
+
 static bool toolboxFilenameValid(const char* name, const bool isCD = false)
 {
     if(strlen(name) == 0)
@@ -95,7 +214,7 @@ static void doCountFiles(const char * dir_name, bool isCD = false)
 {
     FsFile dir;
     FsFile file;
-    char name[MAX_FILE_PATH] = {0};
+    char name[MAX_MAC_PATH + 1] = {0};
     if (!dir.open(dir_name)) {
         if (!isCD && (!SD.mkdir(dir_name) || !dir.open(dir_name))) {
             logmsg("ERROR: Could not open or create BlueSCSI Toolbox shared dir: ", dir_name);
@@ -115,13 +234,10 @@ static void doCountFiles(const char * dir_name, bool isCD = false)
             break;
         }
         bool isDir = file.isDirectory();
-        size_t len = file.getName(name, MAX_FILE_PATH);
+        toolboxGetName(file, name);
         file.close();
         if (isCD && isDir)
             continue;
-        // truncate filename the same way listing does, before validating name
-        if (len > MAX_MAC_PATH)
-            name[MAX_MAC_PATH] = 0x0;
         dbgmsg("TOOLBOX COUNT FILES: truncated filename is '", name, "'");
         // only count valid files.
         if(toolboxFilenameValid(name, isCD))
@@ -147,7 +263,7 @@ static void onListFiles(const char * dir_name, bool isCD = false) {
     FsFile file;
 
     memset(scsiDev.data, 0, ENTRY_SIZE * (MAX_FILE_LISTING_FILES + 1));
-    char name[MAX_FILE_PATH] = {0};
+    char name[MAX_MAC_PATH + 1] = {0};
     uint8_t index = 0;
     uint8_t file_entry[ENTRY_SIZE] = {0};
 
@@ -166,7 +282,7 @@ static void onListFiles(const char * dir_name, bool isCD = false) {
         memset(name, 0, sizeof(name));
         // get base information
         uint8_t isDir = file.isDirectory() ? 0x00 : 0x01;
-        size_t len = file.getName(name, MAX_FILE_PATH);
+        toolboxGetName(file, name);
         uint64_t size = file.fileSize();
         file.close();
         // validate file is allowed for this listing
@@ -174,9 +290,6 @@ static void onListFiles(const char * dir_name, bool isCD = false) {
             continue;
         if (isCD && isDir == 0x00)
             continue;
-        // truncate filename to fit in destination buffer
-        if (len > MAX_MAC_PATH)
-            name[MAX_MAC_PATH] = 0x0;
         dbgmsg("TOOLBOX LIST FILES: truncated filename is '", name, "'");
         // fill output buffer
         file_entry[0] = index;
@@ -206,7 +319,7 @@ static FsFile get_file_from_index(uint8_t index, const char * dir_name, bool isC
 {
     FsFile dir;
     FsFile file_test;
-    char name[MAX_FILE_PATH] = {0};
+    char name[MAX_MAC_PATH + 1] = {0};
 
     dir.open(dir_name);
     dir.rewindDirectory(); // Back to the top
@@ -224,10 +337,7 @@ static FsFile get_file_from_index(uint8_t index, const char * dir_name, bool isC
             file_test.close();
             continue;
         }
-        // truncate filename the same way listing does, before validating name
-        size_t len = file_test.getName(name, MAX_FILE_PATH);
-        if (len > MAX_MAC_PATH)
-            name[MAX_MAC_PATH] = 0x0;
+        toolboxGetName(file_test, name);
         // validate filename
         if(!toolboxFilenameValid(name, isCD))
         {
@@ -324,6 +434,8 @@ static void onGetWorkingDir()
 {
     char dir_name[MAX_FILE_PATH] = {0};
     getEffectiveDir(dir_name);
+    if (toolboxIsSJIS() && g_toolbox_dir_override[0] == '\0')
+        utf8_to_sjis(dir_name, sizeof(dir_name), toolboxRealDir(dir_name));
 
     uint8_t alloc_len = scsiDev.cdb[8];
     if (alloc_len == 0) alloc_len = MAX_FILE_PATH;
@@ -412,14 +524,22 @@ static void onSetNextCD(const char * img_dir)
     uint8_t file_index = scsiDev.cdb[1];
     image_config_t &img = *(image_config_t*)scsiDev.target->cfg;
     FsFile next_cd = get_file_from_index(file_index, img_dir, true);
-    next_cd.getName(name, sizeof(name));
+    size_t name_len = next_cd.getName(name, sizeof(name));
     next_cd.close();
     snprintf(full_path, (MAX_FILE_PATH * 2), "%s/%s", img_dir, name);
+    if (name_len == 0 || strlen(full_path) >= MAX_FILE_PATH)
+    {
+        logmsg("ERROR: CD image name is too long: ", full_path);
+        scsiDev.status = CHECK_CONDITION;
+        scsiDev.target->sense.code = ILLEGAL_REQUEST;
+        scsiDev.phase = STATUS;
+        return;
+    }
     switchNextImage(img, full_path);
 }
 
 FsFile gFile; // global so we can keep it open while transferring.
-void onGetFile10(char * dir_name) {
+void onGetFile10(const char * dir_name) {
     uint8_t index = scsiDev.cdb[1];
 
     uint32_t offset = ((uint32_t)scsiDev.cdb[2] << 24) | ((uint32_t)scsiDev.cdb[3] << 16) | ((uint32_t)scsiDev.cdb[4] << 8) | scsiDev.cdb[5];
@@ -473,7 +593,7 @@ void onGetFile10(char * dir_name) {
 /*
   Prepares a file for receiving. The file name is null terminated in the scsi data.
 */
-static void onSendFilePrep(char * dir_name)
+static void onSendFilePrep(const char * dir_name)
 {
     char file_name[32+1];
 
@@ -493,7 +613,13 @@ static void onSendFilePrep(char * dir_name)
             return;
         }
     }
-    gFile.open(file_name, FILE_WRITE);
+    const char *real_name = file_name;
+    if (toolboxIsSJIS())
+    {
+        sjis_to_utf8(g_toolbox_utf8, sizeof(g_toolbox_utf8), file_name);
+        real_name = g_toolbox_utf8;
+    }
+    gFile.open(real_name, FILE_WRITE);
     SD.chdir("/");
     if(gFile.isOpen() && gFile.isWritable())
     {
@@ -604,28 +730,28 @@ extern "C" int scsiToolboxCommand()
         char img_dir[MAX_FILE_PATH];
         dbgmsg("BLUESCSI_TOOLBOX_COUNT_FILES");
         getEffectiveDir(img_dir);
-        doCountFiles(img_dir);
+        doCountFiles(toolboxRealDir(img_dir, true));
     }
     else if (unlikely(command == BLUESCSI_TOOLBOX_LIST_FILES))
     {
         char img_dir[MAX_FILE_PATH];
         dbgmsg("BLUESCSI_TOOLBOX_LIST_FILES");
         getEffectiveDir(img_dir);
-        onListFiles(img_dir);
+        onListFiles(toolboxRealDir(img_dir, true));
     }
     else if (unlikely(command == BLUESCSI_TOOLBOX_GET_FILE))
     {
         char img_dir[MAX_FILE_PATH];
         dbgmsg("BLUESCSI_TOOLBOX_GET_FILE");
         getEffectiveDir(img_dir);
-        onGetFile10(img_dir);
+        onGetFile10(toolboxRealDir(img_dir));
     }
     else if (unlikely(command == BLUESCSI_TOOLBOX_SEND_FILE_PREP))
     {
         char img_dir[MAX_FILE_PATH];
         dbgmsg("BLUESCSI_TOOLBOX_SEND_FILE_PREP");
         getEffectiveDir(img_dir);
-        onSendFilePrep(img_dir);
+        onSendFilePrep(toolboxRealDir(img_dir));
     }
     else if (unlikely(command == BLUESCSI_TOOLBOX_SEND_FILE_10))
     {
