@@ -196,6 +196,8 @@ SECTIONS
 
         /* SCSI commands that don't require high performance */
         *(.text*scsiToolboxCommand*)
+        *BlueSCSI_Toolbox.cpp.o(.text .text*)
+        *BlueSCSI_sjis.c.o(.text .text*)
         *(.text*scsi*Diagnostic*)
         *(.text*Inquiry*)
         *(.text*modeSelect*)
