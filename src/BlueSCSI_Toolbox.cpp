@@ -452,6 +452,108 @@ static void onGetWorkingDir()
     dbgmsg("TOOLBOX GET_WORKING_DIR: '", dir_name, "'");
 }
 
+// Files the host may write to in place. They stay open over SCSI bus resets, since the host
+// goes on writing to its disks after its operating system has reset the bus.
+static FsFile g_write_files[TOOLBOX_WRITE_SLOTS];
+
+void toolboxCloseWriteFiles()
+{
+    for (FsFile &file : g_write_files)
+        file.close();
+}
+
+static void toolboxIllegalRequest()
+{
+    scsiDev.status = CHECK_CONDITION;
+    scsiDev.target->sense.code = ILLEGAL_REQUEST;
+    scsiDev.phase = STATUS;
+}
+
+static void onWriteOpen(const char *dir_name)
+{
+    uint8_t slot = scsiDev.cdb[3];
+    if (!ini_getbool("SCSI", "ToolboxFdWrite", false, CONFIGFILE))
+    {
+        toolboxIllegalRequest();
+        return;
+    }
+    if (slot == 0xFF)
+    {
+        toolboxCloseWriteFiles();
+        scsiDev.phase = STATUS;
+        return;
+    }
+    if (slot >= TOOLBOX_WRITE_SLOTS)
+    {
+        toolboxIllegalRequest();
+        return;
+    }
+    FsFile &file = g_write_files[slot];
+    file.close();
+    FsFile found = get_file_from_index(scsiDev.cdb[2], dir_name);
+    // The read-only attribute protects an image, like the tab of a floppy disk
+    if (found.isOpen() && !found.isDirectory() && !found.isReadOnly())
+    {
+        uint32_t dir_index = found.dirIndex();
+        found.close();
+        FsFile dir;
+        if (dir.open(dir_name))
+            file.open(&dir, dir_index, O_RDWR);
+    }
+    if (!file.isOpen() || !file.isWritable())
+    {
+        file.close();
+        toolboxIllegalRequest();
+        return;
+    }
+    scsiDev.phase = STATUS;
+}
+
+static void onWriteBlocks()
+{
+    uint8_t slot = scsiDev.cdb[2];
+    uint32_t block = ((uint32_t)scsiDev.cdb[3] << 16) | ((uint32_t)scsiDev.cdb[4] << 8) | scsiDev.cdb[5];
+    uint32_t len = (uint32_t)scsiDev.cdb[6] * 512;
+    uint64_t pos = (uint64_t)block * 512;
+
+    // The size of the file never changes
+    if (slot >= TOOLBOX_WRITE_SLOTS || !g_write_files[slot].isOpen() ||
+        len == 0 || len > sizeof(scsiDev.data) || pos + len > g_write_files[slot].fileSize())
+    {
+        toolboxIllegalRequest();
+        return;
+    }
+
+    int parityError = 0;
+    scsiEnterPhase(DATA_OUT);
+    scsiRead(scsiDev.data, len, &parityError);
+    if (scsiDev.resetFlag)
+        return;
+    if (parityError)
+    {
+        scsiDev.status = CHECK_CONDITION;
+        scsiDev.target->sense.code = ABORTED_COMMAND;
+        scsiDev.target->sense.asc = SCSI_PARITY_ERROR;
+        scsiDev.phase = STATUS;
+        return;
+    }
+
+    // Answer only when the data is on the card, the user may switch off at any time.
+    // Always seek from the start: after a failed write SdFat may already be in the next cluster
+    // with the position unchanged, and a retry from there would go to the wrong place.
+    // seekSet(0) alone does nothing when the position is already 0.
+    FsFile &file = g_write_files[slot];
+    if (!file.seekSet(1) || !file.seekSet(0) || !file.seekSet(pos) || file.write(scsiDev.data, len) != len || !file.sync())
+    {
+        logmsg("ERROR: Toolbox write failed, slot ", (int)slot, " block ", (int)block);
+        file.clearWriteError();
+        scsiDev.status = CHECK_CONDITION;
+        scsiDev.target->sense.code = MEDIUM_ERROR;
+        scsiDev.target->sense.asc = WRITE_ERROR_AUTO_REALLOCATION_FAILED;
+    }
+    scsiDev.phase = STATUS;
+}
+
 // Handle 0xD9 metadata command with subcommands
 // CDB[1] = subcommand
 // CDB[8] = allocation length (0 = 8 for backward compatibility)
@@ -464,6 +566,22 @@ static void onMetadataCommand()
     {
         dbgmsg("TOOLBOX_METADATA: SET_WORKING_DIR");
         onSetWorkingDir();
+        return;
+    }
+
+    if (subcommand == TOOLBOX_SUBCMD_WRITE_OPEN)
+    {
+        char img_dir[MAX_FILE_PATH];
+        dbgmsg("TOOLBOX_METADATA: WRITE_OPEN");
+        getEffectiveDir(img_dir);
+        onWriteOpen(toolboxRealDir(img_dir));
+        return;
+    }
+
+    if (subcommand == TOOLBOX_SUBCMD_WRITE_BLOCKS)
+    {
+        dbgmsg("TOOLBOX_METADATA: WRITE_BLOCKS");
+        onWriteBlocks();
         return;
     }
 
@@ -613,6 +731,8 @@ static void onSendFilePrep(const char * dir_name)
             return;
         }
     }
+    // This truncates a file that may be open for in-place writes, its clusters can go to another file
+    toolboxCloseWriteFiles();
     const char *real_name = file_name;
     if (toolboxIsSJIS())
     {

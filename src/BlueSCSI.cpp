@@ -62,6 +62,7 @@
 #include "BlueSCSI_log_trace.h"
 #include "BlueSCSI_settings.h"
 #include "BlueSCSI_disk.h"
+#include "BlueSCSI_Toolbox.h"
 #include "BlueSCSI_audio.h"
 #include "BlueSCSI_initiator.h"
 #include "BlueSCSI_msc_initiator.h"
@@ -848,6 +849,7 @@ STATIC_TESTABLE bool mountSDCard()
   invalidate_ini_cache();
   g_logfile.close();
   scsiDiskCloseSDCardImages();
+  toolboxCloseWriteFiles();
 
   uint8_t sdio_config_flags = 0;
 #if defined(BLUESCSI_ULTRA) || defined(BLUESCSI_ULTRA_WIDE) 

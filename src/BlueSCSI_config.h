@@ -33,7 +33,7 @@
 // Use variables for version number
 #define FW_VER_NUM      "2026.08.18"
 // rel or dev only.
-#define FW_VER_SUFFIX   "sjis1"
+#define FW_VER_SUFFIX   "sjis2"
 
 #define DEF_STRINGFY(DEF) STRINGFY(DEF)
 #define STRINGFY(STR) #STR

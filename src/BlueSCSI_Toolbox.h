@@ -44,6 +44,10 @@
 #define TOOLBOX_SUBCMD_GET_CAPABILITIES 0x01
 #define TOOLBOX_SUBCMD_SET_WORKING_DIR   0x02
 #define TOOLBOX_SUBCMD_GET_WORKING_DIR   0x03
+// In-place writes to image files. Not an upstream command: only with ToolboxFdWrite = 1.
+// There is no capability flag, clients see CHECK CONDITION from OPEN when it is not available.
+#define TOOLBOX_SUBCMD_WRITE_OPEN        0x40  // CDB[2] file index in the working directory, CDB[3] slot (0xFF: close all)
+#define TOOLBOX_SUBCMD_WRITE_BLOCKS      0x41  // CDB[2] slot, CDB[3-5] first 512 byte block, CDB[6] number of blocks
 
 // Capability flags for TOOLBOX_SUBCMD_GET_CAPABILITIES
 #define TOOLBOX_CAP_LARGE_TRANSFERS     0x01  // Supports transfers larger than 512 bytes
@@ -52,3 +56,10 @@
 
 // Current Toolbox API version
 #define TOOLBOX_API_VERSION             0
+
+#define TOOLBOX_WRITE_SLOTS             7
+
+#ifdef __cplusplus
+// Forget the files opened for in-place writes. To be called before the SD card is mounted again.
+void toolboxCloseWriteFiles();
+#endif
