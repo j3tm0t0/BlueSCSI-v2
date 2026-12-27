@@ -469,6 +469,21 @@ static void toolboxIllegalRequest()
     scsiDev.phase = STATUS;
 }
 
+// Only files below the shared directory can be written in place. The host can list any directory,
+// and the images of the emulated drives are usually in the root directory.
+static bool toolboxIsInSharedDir(const char *dir_name)
+{
+    char shared[MAX_FILE_PATH];
+    getToolBoxSharedDir(shared);
+    const char *base = shared;
+    while (*base == '/') base++;
+    while (*dir_name == '/') dir_name++;
+    size_t len = strlen(base);
+    while (len > 0 && base[len - 1] == '/') len--;
+    return len > 0 && strncasecmp(dir_name, base, len) == 0 &&
+           (dir_name[len] == '\0' || dir_name[len] == '/') && !strstr(dir_name, "..");
+}
+
 static void onWriteOpen(const char *dir_name)
 {
     uint8_t slot = scsiDev.cdb[3];
@@ -483,7 +498,7 @@ static void onWriteOpen(const char *dir_name)
         scsiDev.phase = STATUS;
         return;
     }
-    if (slot >= TOOLBOX_WRITE_SLOTS)
+    if (slot >= TOOLBOX_WRITE_SLOTS || !toolboxIsInSharedDir(dir_name))
     {
         toolboxIllegalRequest();
         return;
