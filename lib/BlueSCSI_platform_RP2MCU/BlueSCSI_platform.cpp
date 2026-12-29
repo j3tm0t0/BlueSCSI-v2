@@ -1542,13 +1542,15 @@ static void usb_input_poll()
                 if (mass_storage_reboot_keyed)
                 {
                     logmsg("Rebooting into mass storage");
-                    // A watchdog reset drops the supply on some boards (Ultra Wide
-                    // reports HAD_POR afterwards), wiping the scratch0 magic.
-                    // SYSRESETREQ keeps the watchdog block powered so it survives.
                     // Arm only once confirmed. Setting it on 'm' outlived
                     // "Cleared reboot setting" and any later reset booted into
                     // mass storage.
                     *scratch0 = REBOOT_INTO_MASS_STORAGE_MAGIC_NUM;
+#if defined(BLUESCSI_ULTRA) || defined(BLUESCSI_ULTRA_WIDE)
+                    // A watchdog reset drops the supply on some boards (Ultra Wide
+                    // reports HAD_POR afterwards), wiping the scratch0 magic.
+                    // SYSRESETREQ keeps the watchdog block powered so it survives.
+                    //
                     // platform_delay_ms_with_usb() only runs tud_task(); usb_log_poll()
                     // is what moves the log into the CDC FIFO, so pump both or the
                     // message above never reaches the console before the reset.
@@ -1559,6 +1561,15 @@ static void usb_input_poll()
                     }
                     scb_hw->aircr = 0x05FA0004;
                     while (1);
+#else
+                    // Pico based boards probe the board revision (checkIs2023a) and
+                    // Pico W (CheckPicoW) from pin levels at boot. After SYSRESETREQ
+                    // both probes were seen to misread on a Pico 2: a pre-2023_09a
+                    // board then drives REQ on the wrong pin and the host never
+                    // answers. The watchdog resets the whole chip and scratch0
+                    // survives it here, so use the same reset as a basic reboot.
+                    watchdog_reboot(0, 0, 2000);
+#endif
                 }
                 else if (basic_reboot_keyed)
                 {
